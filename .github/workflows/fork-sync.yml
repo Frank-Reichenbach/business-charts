@@ -1,0 +1,64 @@
+# Keeps this fork of grafana/business-charts up to date: copies all branches and tags of the original once a day.
+# Only this branch (fork-sync, the default branch) belongs to the fork itself; see README.md.
+name: Sync fork
+
+on:
+  schedule:
+    - cron: "23 4 * * *" # once a day, 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write # switch off the workflows of the original and cancel their runs
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/grafana/business-charts.git
+  OWN_WORKFLOW: .github/workflows/fork-sync.yml
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Switch off the workflows of the original
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/actions/workflows" \
+            --jq ".workflows[] | select(.path != \"$OWN_WORKFLOW\" and .state == \"active\") | .id" |
+            while read -r id; do gh api --silent -X PUT "repos/$REPO/actions/workflows/$id/disable"; done
+
+      - name: Copy all branches and tags of the original into this fork
+        env:
+          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FORK_SYNC_TOKEN" ]; then
+            echo "::error::Repository secret FORK_SYNC_TOKEN is missing (see README.md)"
+            exit 1
+          fi
+          git init -q --bare mirror.git
+          git -C mirror.git fetch -q "$UPSTREAM" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+          # This branch belongs to the fork alone and is never overwritten from the original.
+          git -C mirror.git update-ref -d refs/heads/fork-sync 2>/dev/null || true
+          auth="$(printf 'x-access-token:%s' "$FORK_SYNC_TOKEN" | base64 -w0)"
+          git -C mirror.git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            push "https://github.com/$REPO.git" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+
+      - name: Switch off newly copied workflows and cancel their runs
+        if: always()
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$REPO/actions/workflows" \
+            --jq ".workflows[] | select(.path != \"$OWN_WORKFLOW\" and .state == \"active\") | .id" |
+            while read -r id; do gh api --silent -X PUT "repos/$REPO/actions/workflows/$id/disable"; done
+          for status in queued in_progress; do
+            gh api --paginate "repos/$REPO/actions/runs?status=$status" \
+              --jq ".workflow_runs[] | select(.path != \"$OWN_WORKFLOW\") | .id" |
+              while read -r id; do gh api --silent -X POST "repos/$REPO/actions/runs/$id/cancel" || true; done
+          done
